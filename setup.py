@@ -1,3 +1,5 @@
+import os
+from glob import glob
 from setuptools import find_packages, setup
 
 package_name = 'tars_final_lab'
@@ -10,6 +12,8 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
+	(os.path.join('share', package_name, 'launch'), glob('launch/*.py')),
+	(os.path.join('share', package_name, 'models'), glob('models/*.xml')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -24,6 +28,9 @@ setup(
     },
     entry_points={
         'console_scripts': [
+		'behavior_manager=tars_final_lab.behavior_manager:main',
+		'drive_control=tars_final_lab.drive_control:main',
+		'classifier_node=tars_final_lab.classifier_node:main',
         ],
     },
 )
