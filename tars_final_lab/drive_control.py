@@ -2,11 +2,11 @@
 """
 Drive control node.
 In : /drive_cmd (String: FORWARD | LEFT | RIGHT | AROUND | STOP)
-     /scan, /odom, /image_raw/compressed
+     /scan, /odom, raw camera Image
 Out: /cmd_vel (Twist), /drive_status (String: ARRIVED | TURN_DONE)
 
 FORWARD: drive straight (hold grid heading, or steer on sign centroid when a
-         sign is visible) until the front wall is at `stop_distance`.
+         sign is visible) until the front wall is at cell_size / 2.
 Turns  : rotate in place to a new absolute grid heading (no drift buildup).
 """
 import math
@@ -15,7 +15,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import CompressedImage, LaserScan
+from sensor_msgs.msg import Image, LaserScan
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import Twist
 from std_msgs.msg import String
@@ -26,6 +26,26 @@ RANGES = [
     ((85, 45, 80), (115, 255, 255)),
     ((160, 120, 100), (175, 255, 255)),
 ]
+
+CHANNELS = {'rgb8': 3, 'bgr8': 3, 'rgba8': 4, 'bgra8': 4, 'mono8': 1}
+
+
+def image_to_bgr(msg):
+    """sensor_msgs/Image -> BGR uint8 array (no cv_bridge). None if unsupported."""
+    ch = CHANNELS.get(msg.encoding)
+    if ch is None:
+        return None
+    arr = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)
+    arr = arr[:, :msg.width * ch].reshape(msg.height, msg.width, ch)
+    if msg.encoding == 'rgb8':
+        return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+    if msg.encoding == 'rgba8':
+        return cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
+    if msg.encoding == 'bgra8':
+        return cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+    if msg.encoding == 'mono8':
+        return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+    return np.ascontiguousarray(arr)  # bgr8
 
 
 def wrap(a):
@@ -40,11 +60,14 @@ class DriveControl(Node):
     def __init__(self):
         super().__init__('drive_control')
         p = self.declare_parameter
+        p('image_topic', '/simulated_camera/image_raw')
         p('cell_size', 0.40)         # m, grid cell width
         p('max_lin', 0.15)           # m/s
         p('min_lin', 0.04)           # m/s
         p('kp_lin', 0.8)
-        p('kp_sign', 0.8)            # rad/s per unit normalized pixel error
+        p('aim_rate', 0.4)           # rad/s of heading-aim shift per unit sign pixel error
+        p('aim_max', 0.17)           # rad (~10 deg) max aim offset from grid heading
+        p('sign_active_dist', 1.0)   # m, only fine-center on the sign inside this range
         p('kp_heading', 1.5)
         p('max_ang', 0.6)            # rad/s while driving
         p('turn_max_ang', 1.0)
@@ -56,10 +79,9 @@ class DriveControl(Node):
         p('sign_min_area', 300.0)    # px
         p('sign_timeout', 0.5)       # s
 
-        g = lambda n: self.get_parameter(n).value
-        self.cell = g('cell_size')
+        self.g = lambda n: self.get_parameter(n).value
+        self.cell = self.g('cell_size')
         self.stop_dist = self.cell / 2.0   # robot center to wall at cell center
-        self.g = g
 
         self.mode = 'IDLE'
         self.yaw = None
@@ -68,11 +90,12 @@ class DriveControl(Node):
         self.sign_err = None
         self.sign_time = None
         self.arrive_count = 0
+        self.aim_offset = 0.0
 
         self.create_subscription(String, '/drive_cmd', self._cmd_cb, 10)
         self.create_subscription(LaserScan, '/scan', self._scan_cb, qos_profile_sensor_data)
         self.create_subscription(Odometry, '/odom', self._odom_cb, 10)
-        self.create_subscription(CompressedImage, '/image_raw/compressed', self._img_cb, 10)
+        self.create_subscription(Image, self.g('image_topic'), self._img_cb, 10)
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.status_pub = self.create_publisher(String, '/drive_status', 10)
         self.create_timer(0.05, self._loop)
@@ -96,8 +119,13 @@ class DriveControl(Node):
     def _img_cb(self, msg):
         if self.mode != 'FORWARD':
             return
-        frame = cv2.imdecode(np.frombuffer(msg.data, np.uint8), cv2.IMREAD_COLOR)
+        try:
+            frame = image_to_bgr(msg)
+        except Exception as e:
+            self.get_logger().error(f'image conversion failed: {e!r}', throttle_duration_sec=2.0)
+            return
         if frame is None:
+            self.get_logger().error(f'unsupported encoding {msg.encoding}', throttle_duration_sec=2.0)
             return
         hsv = cv2.cvtColor(cv2.GaussianBlur(frame, (11, 11), 0), cv2.COLOR_BGR2HSV)
         mask = np.zeros(hsv.shape[:2], np.uint8)
@@ -116,11 +144,13 @@ class DriveControl(Node):
 
     def _cmd_cb(self, msg):
         c = msg.data.upper()
+        self.get_logger().info(f'cmd: {c}')
         if self.heading_goal is None and c != 'STOP':
             self.get_logger().warn('No odom yet; ignoring command')
             return
         if c == 'FORWARD':
             self.arrive_count = 0
+            self.aim_offset = 0.0
             self.mode = 'FORWARD'
         elif c in ('LEFT', 'RIGHT', 'AROUND'):
             self.heading_goal = wrap(self.heading_goal + {'LEFT': math.pi / 2,
@@ -158,7 +188,8 @@ class DriveControl(Node):
 
         elif self.mode == 'FORWARD':
             if self.front is None:
-                self.cmd_pub.publish(Twist())   # no lidar reading: hold still
+                self.get_logger().warn('no valid lidar reading ahead', throttle_duration_sec=2.0)
+                self.cmd_pub.publish(Twist())   # hold still
                 return
             remaining = self.front - self.stop_dist
             if remaining <= self.g('dist_tol'):
@@ -166,15 +197,22 @@ class DriveControl(Node):
                 self.cmd_pub.publish(Twist())
                 if self.arrive_count >= 3:      # debounce
                     self.mode = 'IDLE'
+                    self.get_logger().info(f'ARRIVED (front={self.front:.3f} m)')
                     self.status_pub.publish(String(data='ARRIVED'))
                 return
             self.arrive_count = 0
             cmd.linear.x = clip(self.g('kp_lin') * remaining, self.g('min_lin'), self.g('max_lin'))
-            if self._sign_fresh():
-                w = -self.g('kp_sign') * self.sign_err
-            else:
-                w = self.g('kp_heading') * wrap(self.heading_goal - self.yaw)
+            # Hold grid heading; sign only nudges a small, rate-limited aim offset
+            if self._sign_fresh() and self.front < self.g('sign_active_dist'):
+                self.aim_offset = clip(
+                    self.aim_offset - self.g('aim_rate') * self.sign_err * 0.05,
+                    -self.g('aim_max'), self.g('aim_max'))
+            w = self.g('kp_heading') * wrap(self.heading_goal + self.aim_offset - self.yaw)
             cmd.angular.z = clip(w, -self.g('max_ang'), self.g('max_ang'))
+            self.get_logger().info(
+                f'FWD front={self.front:.2f} v={cmd.linear.x:.2f} w={cmd.angular.z:.2f} '
+                f'sign={"%.2f" % self.sign_err if self._sign_fresh() else "none"} aim={self.aim_offset:.3f}',
+                throttle_duration_sec=1.0)
 
         self.cmd_pub.publish(cmd)
 
@@ -182,10 +220,16 @@ class DriveControl(Node):
 def main():
     rclpy.init()
     node = DriveControl()
-    rclpy.spin(node)
-    node.cmd_pub.publish(Twist())
-    node.destroy_node()
-    rclpy.shutdown()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if rclpy.ok():
+            node.cmd_pub.publish(Twist())
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':

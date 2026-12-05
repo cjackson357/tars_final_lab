@@ -10,13 +10,14 @@ import rclpy
 from rclpy.node import Node
 from std_msgs.msg import Int32, String
 
-# EDIT to match your model's labels. 0 = no sign.
+EMPTY_LABEL = 3   # "nothing" class (must match classifier_node.py)
+
+# label -> action
 ACTION_MAP = {
     1: 'LEFT',
     2: 'RIGHT',
-    3: 'AROUND',
-    4: 'STOP',      # goal
-    5: 'FORWARD',   # continue straight
+    4: 'AROUND',
+    5: 'STOP',      # goal / stop
 }
 
 
@@ -24,7 +25,7 @@ class BehaviorManager(Node):
     def __init__(self):
         super().__init__('behavior_manager')
         self.state = 'STARTUP'
-        self.last_label = 0   # last non-empty classification since last action
+        self.last_label = None   # last non-empty classification since last action
 
         self.create_subscription(Int32, '/sign_label', self._label_cb, 10)
         self.create_subscription(String, '/drive_status', self._status_cb, 10)
@@ -41,12 +42,18 @@ class BehaviorManager(Node):
         self._send('FORWARD')
 
     def _label_cb(self, msg):
-        if msg.data != 0:
+        if msg.data != getattr(self, '_prev_label', None):
+            self.get_logger().info(
+                f'[label] {getattr(self, "_prev_label", None)} -> {msg.data} '
+                f'(state={self.state}, mapped={ACTION_MAP.get(msg.data)})')
+            self._prev_label = msg.data
+        if msg.data != EMPTY_LABEL:
             self.last_label = msg.data
         if self.state == 'AT_SIGN':      # arrived with no sign seen yet: act once one appears
             self._act()
 
     def _status_cb(self, msg):
+        self.get_logger().info(f'[status] {msg.data} (state={self.state}, last_label={self.last_label})')
         if msg.data == 'ARRIVED' and self.state == 'DRIVING':
             self.state = 'AT_SIGN'
             self._act()
@@ -55,11 +62,12 @@ class BehaviorManager(Node):
             self._send('FORWARD')
 
     def _act(self):
-        if self.last_label == 0:
+        if self.last_label is None:
             self.get_logger().warn('At cell center but no sign classified yet; waiting')
             return
         action = ACTION_MAP.get(self.last_label)
-        label, self.last_label = self.last_label, 0   # consume
+        self.get_logger().info(f'[act] last_label={self.last_label} -> action={action}')
+        label, self.last_label = self.last_label, None   # consume
         if action is None:
             self.get_logger().error(f'Unmapped label {label}; stopping')
             self.state = 'DONE'
@@ -79,9 +87,14 @@ class BehaviorManager(Node):
 def main():
     rclpy.init()
     node = BehaviorManager()
-    rclpy.spin(node)
-    node.destroy_node()
-    rclpy.shutdown()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':
