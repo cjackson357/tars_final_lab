@@ -91,14 +91,16 @@ class DriveControl(Node):
         self.sign_time = None
         self.arrive_count = 0
         self.aim_offset = 0.0
+        self.pending_cmd = None
 
         self.create_subscription(String, '/drive_cmd', self._cmd_cb, 10)
         self.create_subscription(LaserScan, '/scan', self._scan_cb, qos_profile_sensor_data)
         self.create_subscription(Odometry, '/odom', self._odom_cb, 10)
-        self.create_subscription(Image, self.g('image_topic'), self._img_cb, 10)
+        self.create_subscription(Image, self.g('image_topic'), self._img_cb, qos_profile_sensor_data)
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.status_pub = self.create_publisher(String, '/drive_status', 10)
         self.create_timer(0.05, self._loop)
+        self.create_timer(2.0, self._health)
 
     # ---------------- callbacks ----------------
     def _odom_cb(self, msg):
@@ -106,6 +108,10 @@ class DriveControl(Node):
         self.yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         if self.heading_goal is None:
             self.heading_goal = self.yaw
+            self.get_logger().info('first odom received')
+            if self.pending_cmd is not None:
+                c, self.pending_cmd = self.pending_cmd, None
+                self._apply(c)
 
     def _scan_cb(self, msg):
         r = np.asarray(msg.ranges, dtype=np.float32)
@@ -146,8 +152,12 @@ class DriveControl(Node):
         c = msg.data.upper()
         self.get_logger().info(f'cmd: {c}')
         if self.heading_goal is None and c != 'STOP':
-            self.get_logger().warn('No odom yet; ignoring command')
+            self.get_logger().warn('No odom yet; will run command when odom arrives')
+            self.pending_cmd = c
             return
+        self._apply(c)
+
+    def _apply(self, c):
         if c == 'FORWARD':
             self.arrive_count = 0
             self.aim_offset = 0.0
@@ -158,10 +168,17 @@ class DriveControl(Node):
                                                           'AROUND': math.pi}[c])
             self.mode = 'TURN'
         elif c == 'STOP':
+            self.pending_cmd = None
             self.mode = 'IDLE'
             self.cmd_pub.publish(Twist())
         else:
             self.get_logger().warn(f'Unknown command {c}')
+
+    def _health(self):
+        self.get_logger().info(
+            f'[health] mode={self.mode} odom={"OK" if self.yaw is not None else "MISSING"} '
+            f'front={"%.2f" % self.front if self.front is not None else "MISSING"} '
+            f'/cmd_vel subscribers={self.cmd_pub.get_subscription_count()}')
 
     # ---------------- control loop ----------------
     def _sign_fresh(self):

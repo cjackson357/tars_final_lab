@@ -30,13 +30,18 @@ class BehaviorManager(Node):
         self.create_subscription(Int32, '/sign_label', self._label_cb, 10)
         self.create_subscription(String, '/drive_status', self._status_cb, 10)
         self.cmd_pub = self.create_publisher(String, '/drive_cmd', 10)
-        self._start_timer = self.create_timer(2.0, self._start)   # let connections form
+        self._start_timer = self.create_timer(0.5, self._start)
 
     def _send(self, cmd):
         self.get_logger().info(f'[{self.state}] -> {cmd}')
         self.cmd_pub.publish(String(data=cmd))
 
     def _start(self):
+        # wait until drive_control is matched, or the one-shot command is lost (slow discovery)
+        if self.cmd_pub.get_subscription_count() == 0:
+            self.get_logger().info('waiting for drive_control to subscribe to /drive_cmd...',
+                                   throttle_duration_sec=2.0)
+            return
         self._start_timer.cancel()
         self.state = 'DRIVING'
         self._send('FORWARD')
