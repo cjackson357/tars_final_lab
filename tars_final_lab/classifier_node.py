@@ -50,7 +50,7 @@ class Classifier(Node):
     def __init__(self):
         super().__init__('classifier')
         self.declare_parameter('model_path', 'knn_model.xml')
-        self.declare_parameter('image_topic', '/image_raw/compressed')
+        self.declare_parameter('image_topic', '/image_raw')
         self.declare_parameter('debug', True)
         self.declare_parameter('min_area', 150.0)
         path = os.path.expanduser(self.get_parameter('model_path').value)
