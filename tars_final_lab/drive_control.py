@@ -60,7 +60,7 @@ class DriveControl(Node):
     def __init__(self):
         super().__init__('drive_control')
         p = self.declare_parameter
-        p('image_topic', '/simulated_camera/image_raw')
+        p('image_topic', '/image_raw')
         p('cell_size', 0.40)         # m, grid cell width
         p('max_lin', 0.15)           # m/s
         p('min_lin', 0.04)           # m/s
